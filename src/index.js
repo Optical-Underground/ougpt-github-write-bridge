@@ -1,4 +1,10 @@
 import crypto from "crypto";
+import {
+  findMergeApproval,
+  mergeApprovalText,
+  mergeIfBaseUnchanged,
+  parseMergePolicies,
+} from "./mergeApproval.js";
 import express from "express";
 import jwt from "jsonwebtoken";
 import { Octokit } from "@octokit/rest";
@@ -76,6 +82,7 @@ const ACTION_AUTHORIZATION_TTL_SECONDS = Number(
   process.env.ACTION_AUTHORIZATION_TTL_SECONDS || 300
 );
 const DEPLOYMENT_HOOKS = parseDeploymentHooks(process.env.DEPLOYMENT_HOOKS_JSON || "");
+const MERGE_POLICIES = parseMergePolicies(process.env.MERGE_APPROVAL_POLICIES_JSON);
 const consumeActionAuthorization = createAuthorizationConsumer({
   secret: ACTION_AUTHORIZATION_SECRET,
 });
@@ -112,6 +119,23 @@ function isRepoAllowed(fullRepo) {
 
 function isRepoExplicitlyAllowedForExecution(fullRepo) {
   return ALLOWED_REPOS.includes(fullRepo);
+}
+
+function mergePolicy(repo) {
+  if (!isRepoExplicitlyAllowedForExecution(repo) || PRODUCTION_TARGETS[repo] || DEPLOYMENT_HOOKS[repo]) return null;
+  return MERGE_POLICIES.get(repo) ?? null;
+}
+
+async function verifiedMergeApproval({octokit, policy, context, repo, prNumber}) {
+  const actorId = AUTH_MODE === "app"
+    ? null
+    : (await octokit.users.getAuthenticated()).data.id;
+  if (AUTH_MODE !== "app" && !Number.isSafeInteger(actorId)) {
+    throw new Error("Unable to verify the bridge GitHub identity");
+  }
+  return findMergeApproval({
+    policy, pull:context.pull, reviews:context.reviews, repo, prNumber, actorId,
+  });
 }
 
 function parseRepo(fullRepo) {
@@ -387,8 +411,8 @@ async function getPullContext({ octokit, owner, repoName, prNumber }) {
     authMode: AUTH_MODE,
     verificationToken: GH_TOKEN,
   });
-  const [reviewsResponse, verification] = await Promise.all([
-    octokit.pulls.listReviews({
+  const [reviews, verification] = await Promise.all([
+    octokit.paginate(octokit.pulls.listReviews,{
       owner,
       repo: repoName,
       pull_number: prNumber,
@@ -404,7 +428,7 @@ async function getPullContext({ octokit, owner, repoName, prNumber }) {
 
   return {
     pull,
-    reviews: reviewsResponse.data || [],
+    reviews,
     ...verification,
   };
 }
@@ -681,8 +705,9 @@ async function handleMergePrepare(req, res) {
       error: "repo, positive integer pr_number, and expected_head_commit required",
     });
   }
-  if (!isRepoExplicitlyAllowedForExecution(repo)) {
-    return res.status(403).json({ error: "Repo not explicitly allowed for guarded execution" });
+  const policy = mergePolicy(repo);
+  if (!policy) {
+    return res.status(403).json({ error: "Owner-approved merge is disabled for this repository" });
   }
 
   try {
@@ -702,6 +727,21 @@ async function handleMergePrepare(req, res) {
       return res.status(200).json({ ok: true, ready: false, ...readiness });
     }
 
+    if (context.pull.base.ref !== policy.baseRef) {
+      return res.status(403).json({ error: "Owner-approved merge is disabled for the target branch" });
+    }
+    const approvalId = await verifiedMergeApproval({octokit,policy,context,repo,prNumber});
+    if (!approvalId) {
+      return res.status(200).json({
+        ok:true, ready:false, approval_required:true,
+        snapshot:readiness.snapshot,
+        approval_review_body:mergeApprovalText({
+          repo, prNumber, head:expectedHeadCommit, base:context.pull.base.sha,
+        }),
+        errors:[{code:"owner_review_required",message:"A configured owner must submit a GitHub Approve review with the exact approval text."}],
+      });
+    }
+
     const authorization = issueActionAuthorization({
       secret: ACTION_AUTHORIZATION_SECRET,
       operation: "merge",
@@ -711,6 +751,7 @@ async function handleMergePrepare(req, res) {
         expected_head_commit: expectedHeadCommit,
         expected_base_commit: context.pull.base.sha,
         merge_method: "merge",
+        approval_review_id: approvalId,
       },
       ttlSeconds: ACTION_AUTHORIZATION_TTL_SECONDS,
     });
@@ -724,6 +765,7 @@ async function handleMergePrepare(req, res) {
       expires_at: authorization.payload.expires_at,
       expected_base_commit: context.pull.base.sha,
       approval_required: true,
+      approval_review_id: approvalId,
     });
   } catch (err) {
     return res.status(err?.status === 404 ? 404 : 500).json({
@@ -760,8 +802,9 @@ async function handleMergeExecute(req, res) {
     if (!repo || !parsePositivePrNumber(prNumber) || !expectedHeadCommit || !expectedBaseCommit) {
       throw new Error("authorization_token_scope_mismatch");
     }
-    if (!isRepoExplicitlyAllowedForExecution(repo)) {
-      return res.status(403).json({ error: "Repo not explicitly allowed for guarded execution" });
+    const policy = mergePolicy(repo);
+    if (!policy || !Number.isSafeInteger(authorization.details.approval_review_id)) {
+      return res.status(403).json({ error: "Owner-approved merge is disabled or requires a fresh approval" });
     }
 
     const { owner, repo: repoName } = parseRepo(repo);
@@ -785,14 +828,23 @@ async function handleMergeExecute(req, res) {
       });
     }
 
-    const response = await octokit.pulls.merge({
-      owner,
-      repo: repoName,
-      pull_number: prNumber,
-      merge_method: "merge",
-      sha: expectedHeadCommit,
+    const approvalId = await verifiedMergeApproval({octokit,policy,context,repo,prNumber});
+    if (approvalId !== authorization.details.approval_review_id) {
+      return res.status(403).json({ error: "Owner approval changed, expired, or was dismissed" });
+    }
+    const response = await mergeIfBaseUnchanged({
+      octokit, owner, repoName, prNumber, baseRef:policy.baseRef,
+      expectedBaseCommit, expectedHeadCommit,
     });
+    if (!response) {
+      return res.status(409).json({ error: "Base branch moved; prepare and approve again" });
+    }
 
+    if (response.data.merged) {
+      console.log("OWNER_APPROVED_MERGE", JSON.stringify({
+        repo, pr_number:prNumber, merge_commit:response.data.sha, approval_review_id:approvalId,
+      }));
+    }
     return res.status(200).json({
       ok: true,
       executed: Boolean(response.data.merged),
@@ -803,6 +855,7 @@ async function handleMergeExecute(req, res) {
       pr_number: prNumber,
       expected_head_commit: expectedHeadCommit,
       expected_base_commit: expectedBaseCommit,
+      approval_review_id: approvalId,
       rollback: {
         pre_merge_base_commit: expectedBaseCommit,
         merged_head_commit: expectedHeadCommit,
@@ -1030,7 +1083,7 @@ app.get("/capabilities", async (req, res) => {
       state_validate: true,
       production_status: true,
       merge_prepare: true,
-      merge_execute: true,
+      merge_execute: [...MERGE_POLICIES.keys()].some(repo=>Boolean(mergePolicy(repo))),
       deployment_prepare: true,
       deployment_execute: true,
     },
@@ -1042,6 +1095,7 @@ app.get("/capabilities", async (req, res) => {
     production_status_repos: Object.keys(PRODUCTION_TARGETS),
     deployment_hook_repos: Object.keys(DEPLOYMENT_HOOKS),
     guarded_execution_requires_explicit_allowlist: true,
+    owner_approved_merge_repos: [...MERGE_POLICIES.keys()].filter(repo=>Boolean(mergePolicy(repo))),
   });
 });
 

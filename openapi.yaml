@@ -287,7 +287,7 @@ paths:
     post:
       operationId: mergePrepare
       summary: Prepare an exact PR merge authorization without merging
-      description: Rechecks the head, base, reviews, checks, and mergeability, then returns a short-lived signed authorization when ready.
+      description: Checks the exact revisions and owner GitHub approval. Returns review instructions or a short-lived signed merge token.
       x-openai-isConsequential: false
       requestBody:
         required: true
@@ -303,7 +303,7 @@ paths:
     post:
       operationId: mergeExecute
       summary: Merge one exact approved PR
-      description: Consequential action. Revalidates the signed head and base before using GitHub's normal merge operation.
+      description: Consequential action. Requires a fresh matching owner GitHub approval and revalidates the signed revisions before merging.
       x-openai-isConsequential: true
       requestBody:
         required: true

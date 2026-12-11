@@ -67,22 +67,39 @@ never accepted.
 When GitHub reports a pending combined status with zero status contexts and zero check runs, the
 packet reports `checks.state: "none"` rather than a false pending state.
 
-## Guarded merge flow
+## Owner-approved merge flow
 
-1. `POST /pr/merge-prepare` with `repo`, `pr_number`, and `expected_head_commit` performs a
-   read-only fresh check of the PR head, draft and mergeability state, reviews, and checks.
-2. If ready, it captures the current base commit and returns a signed, operation-scoped
-   authorization that expires within five minutes.
-3. `POST /pr/merge-execute` accepts that authorization plus the same visible `repo`, `pr_number`,
-   `expected_head_commit`, and `expected_base_commit`; consumes the token once; proves the
-   displayed target matches the signed target; repeats the entire readiness check; and calls
-   GitHub's normal merge operation with the exact expected head SHA. If either head or base moved,
-   a new preparation and approval are required.
+Merging is disabled by default. Set `MERGE_APPROVAL_POLICIES_JSON` to enable it on a specific
+repository and branch. Configure this only for repositories that cannot deploy on merge.
+For example, an isolated test repository can use the following shape, with the real owner's
+numeric GitHub user ID substituted:
 
-The bridge never force-merges, bypasses branch protection, deletes the branch, or accepts a merge
-target from the execute request. All guarded execution endpoints fail closed unless the repository
-is explicitly present in `ALLOWED_REPOS`, even though legacy read behavior permits an empty
-allowlist.
+```json
+{"owner/test-repo":{"base_ref":"main","approver_user_ids":[123456],"no_auto_deploy":true}}
+```
+
+The repository also must appear in `ALLOWED_REPOS`. Repositories with configured production
+targets or deployment hooks are excluded. Verify that GitHub branch protection applies to
+the bridge credential, requires the branch to be up to date, and has no bypass for that actor.
+The bridge rejects a PAT that belongs to one of the configured approvers.
+
+1. Run `mergePrepare` for the exact PR and head commit. When approval is missing, it returns
+   the required review text, which includes the repository, PR, head SHA, and base SHA.
+2. The owner checks the pull request in GitHub and submits an **Approve** review with that
+   exact text. The review expires for bridge use after 30 minutes and must apply to the exact head.
+3. Run `mergePrepare` again to obtain the short-lived execution token, then confirm
+   `mergeExecute` in the plugin. The bridge rechecks the same approval, reviews, checks, and
+   live base before calling GitHub's merge endpoint with the expected head SHA.
+4. Verify the result using `productionStatus` and check the target branch. For OU-State,
+   boot from `main` to verify the updated notes are readable.
+
+A later dismissal or requested change invalidates approval. A changed head or base requires
+another owner review. Chat confirmation by itself is insufficient. GitHub checks the head
+atomically at merge time. The bridge reads the live base immediately before the merge call,
+and GitHub branch protection handles changes that land between those requests. Token replay
+protection is process-local; GitHub prevents merging the same PR twice. Keep this flow off
+until the allowlist, branch protection, and a real owner-approved sandbox merge have been
+verified. The deployment action is separate.
 
 ## Guarded deployment flow
 
